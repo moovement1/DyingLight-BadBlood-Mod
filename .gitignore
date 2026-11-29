@@ -1,0 +1,27 @@
+﻿# Build output and IDE files
+x64/
+x86/
+Debug/
+Release/
+.vs/
+*.user
+*.obj
+*.pdb
+*.ilk
+__pycache__/
+*.pyc
+
+# Game data and builds: never commit these (Techland's files, and too big for GitHub)
+*.rpack
+*.rpack.*
+*.anm2
+*.asi
+*.zip
+equip_anim.log
+*.bin
+*.csb
+*.pak
+*.equip_anim_backup
+*backup
+
+*.v[0-9]*_backup
