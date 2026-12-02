@@ -12,7 +12,7 @@ An ASI plugin plus a rebuilt animation pack that bring Dying Light: Bad Blood's 
 - Bad Blood attack animations (knife charged attack, heavy weapon swings, throws, ground pound).
 - Charged attack, whirlwind, head stomp, attack while falling and ground pound keep needing their skill (optional `Unlock*` settings remove that).
 - Bad Blood's dive attack ("death from above"), adapted to zombies: slowed fall, head destroyed on impact, kick or two-hit ending by weapon, camera that follows the target, per-weapon sounds.
-- Bad Blood's parry against Rais's men (key X, optional).
+- Bad Blood's parry against Rais's men (key X, optional); with bare hands, Dying Light's Grapple throws the enemy aside (Rais's men and ordinary zombies).
 - Bad Blood's charged bow shot after a long enough draw.
 - Every other track Bad Blood adds to its animation banks, with event ids translated to Dying Light's.
 

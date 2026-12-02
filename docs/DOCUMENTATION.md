@@ -1,6 +1,6 @@
 # Dying Light 1 — Weapon Equip Animation Port (Bad Blood → DL1)
 
-*Last updated: 2026-11-29 (v42) — game build 24076292 (Steam update of 2026-07-15, gamedll timestamp 2026-07-05)*
+*Last updated: 2026-12-02 (v47) — game build 24076292 (Steam update of 2026-07-15, gamedll timestamp 2026-07-05)*
 
 ---
 
@@ -814,6 +814,23 @@ dir, severity, first 3 track names of the entry), 300 lines max.
     full_bullet...), so those stay at their bind pose during the draw. Dropped by the user.
   - Heavy two-handed weapons, hand off the shaft in Bad Blood's guard: see `ParryNoHandIK` above (the earlier
     conclusion "holderl is only used by the AI Vis" missed the player's lookup, whose string is "HolderL").
+
+### v44-v47 (2026-11-30 .. 2026-12-02; plugin + ini): key fallback, bare-hand grapple
+- v44, key fallback: `InstallModData` returns whether the Parry / Inspect weapon keys are in the controls menu
+  (`InstallBindings=0` now only checks). If they are not (pak patch failed, e.g. "error 5"), `ParryKey=GAME` becomes
+  `X` and the new `[General] InspectKey=GAME` becomes `Y`, both read with GetAsyncKeyState (log: `Keys  no ... key in
+  the menu`). The installer clears read-only flags, retries the file replace and logs the failing step.
+- v45, shove: with bare hands a parried enemy (Rais's man, or an ordinary zombie whose bank has one of
+  `ParryShoveTracks`, not a shot) is shoved: Crane plays `Fpp_Unarmed_FastFinishWins_Break_Grab`, the enemy a
+  grab-counter / heavy hit reaction. Zombies are found from the damage's IGSObject by RTTI (complete object).
+- v46, pressing `_ACTION_EXECUTE_NAGEWAZA` (0x79) through the player's OnInput does nothing: the game polls it.
+- v47, the game's Grapple: FUN_180BD3800 reads GetActionValue(0x79) >= 0.8 plus a move action (forward -> grab type
+  14, back 13, right 15, left 16), keeps the type at player+0x2BEC for 0.25 s; FUN_180B95E60 then calls
+  FUN_180BE4CE0(player, enemy, type) = `enemy->vt[0x2E8](enemy, 1, player, type)` + stamina cost. The bare-hand parry
+  now calls it with a side throw (15/16, side from the cross product of Crane's facing and the direction to the
+  enemy); if the game refuses, the v45 shove. `ParryGrapple=1` (on). Log: `grapple (grab type 15 right ...): started`.
+- Unverified in game: v47 (which side is "left"), the metal sound heard on the v45 shove, and human enemies picking a
+  zombie track from `ParryShoveTracks` (human banks also hold zombie tracks).
 
 ### v39 (2026-11-24; plugin + data + ini): weapon inspect
 - `Inspect=1` ([General]): pressing the key of the weapon already in hand again plays `Fpp_<AnimPrefix>_Inspect`. The

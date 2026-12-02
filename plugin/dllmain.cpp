@@ -104,7 +104,7 @@ static void Log(const char* fmt, ...) {
 }
 
 // installer.cpp: Bad Blood sounds into the sound bank, Parry / Inspect keys into Options > Controls
-void InstallModData(const char* asiDir, bool sounds, bool bindings, void (*log)(const char* fmt, ...));
+bool InstallModData(const char* asiDir, bool sounds, bool bindings, void (*log)(const char* fmt, ...));
 static bool s_installSounds   = true;
 static uint32_t s_tiredBreathDelayMs = 1000;  // General TiredBreathDelay: the out-of-breath sound waits this long after an attack
 static bool s_installBindings = true;
@@ -145,6 +145,8 @@ static bool  s_firearmShow     = true;   // the firearm arm pose (vis+0x2F38) is
 static float s_bowChargeTime   = 1.0f;   // bow drawn this long (seconds) shoots Bad Blood's charged shot, 0 = off
 static bool  s_parry           = false;  // Bad Blood's parry against Rais's men (changes gameplay: off unless asked)
 static int   s_parryKey        = 0;      // virtual-key code, 0 = the game's Parry binding (ParryKey=GAME)
+static int   s_inspectKey      = 0;      // virtual-key code, 0 = the game's Inspect weapon binding (InspectKey=GAME)
+static bool  s_inspectKeyDown  = false;
 // v40: Parry and Inspect are game actions, bound in Options > Controls (data\scripts\inputs\inputs_keyboard.scr of
 // the mod's pak): two actions Dying Light names but never handles (player OnInput switch: default case)
 static const uint32_t kActParry   = 0xBD;  // _ACTION_UNUSED
@@ -154,14 +156,36 @@ static float s_parryCooldown   = 0.5f;   // f_dlbg_parry_cooldown, from the end 
 static float s_parryRange      = 3.0f;   // Bad Blood: 3 m
 static float s_parryAngle      = 60.0f;  // f_dlbg_parry_angle_max
 static bool  s_parryStagger    = true;   // the parried man takes a kick from the player (recoils)
+// bare hands (Nagewaza guard): the parried man is thrown with Dying Light's own judo throw (grab types 13-16, the
+// NageWaza skill's tracks fpp_unarmed_begin/finishwins_nagewaza*, melee_fighter_a's victim tracks) instead of kicked
+static bool  s_parryThrow      = false;
+static int   s_parryThrowType  = 14;     // 13 nagewazaback, 14 nagewazafront, 15 nagewazaright, 16 nagewazaleft
+static bool  s_parryThrown     = false;
+// v45 bare hands: the enemy (Rais's man or an ordinary zombie) is shoved aside like Dying Light's grab break: the player
+// plays FPP_Unarmed_FastFinishWins_Break_Grab, the enemy a grab-counter / heavy hit reaction from ParryShoveTracks
+static bool  s_parryShove      = true;
+// v46 bare hands: Dying Light's own Grapple (skill NageWaza, key Left Alt, action _ACTION_EXECUTE_NAGEWAZA 0x79) is
+// pressed for the player right after the parried hit; the game then grabs and throws the enemy itself. If no grab
+// started (skill not learned, enemy the game will not grab...), the shove above is done instead.
+static bool  s_parryGrapple    = true;
+static int   s_grappleAction   = 0x79;
+static bool  s_grappleRelease  = false;  // the press was sent: release it on the next update
+static bool  s_parryShoved     = false;
+static char  s_parryShoveAnim[64]  = "FastFinishWins_Break_Grab";
+static char  s_parryShoveTrack[512] =
+    "m_zombie_grab_counter_left_01,m_zombie_grab_counter_right_01,m_zombie_grab_counter_left_02,"
+    "m_zombie_grab_counter_right_04,m_melee_fighter_a_heavy_hitreaction_torso_left_01,"
+    "m_melee_fighter_a_heavy_hitreaction_torso_right_01";  // the throw of the last parry started: no Hit animation, the grab plays
 static float s_parryKickDamage = 1.0f;
 static bool  s_parryReaction   = true;   // the man plays a step-back track as his hit reaction
 // comma-separated, one picked at random each time: Dying Light's own kick-back of Rais's men (root motion: he steps
 // back); m_npc_takedamageparryhit = Bad Blood's ParryHit (added to the human banks by the builder, played in place)
 static char  s_parryReactTrack[256] = "m_melee_fighter_a_hitreaction_kick_hard_01";
-enum { kReactTracksMax = 6 };
+enum { kReactTracksMax = 16 };
 static char  s_reactTracks[kReactTracksMax][64];
 static int   s_reactTrackN = 0;
+static int   s_reactKickN  = 0;   // s_reactTracks[0, kickN): ParryReactionTrack (kick); [kickN, N): ParryShoveTracks
+static bool  s_reactShove  = false;  // the pending reaction is a bare-hand shove (picks among the shove tracks)
 static bool  s_parryMain       = true;   // phases also on the main track (their sounds / slow-mo events play there)
 // light two-handed weapons (stick2close: katana, bat): which parry hit (data build_equip_rpack.py PARRY_HIT_2H):
 // "2h" = the heavy two-handed one, "full" = Bad Blood's own with its contact frames, "" = Bad Blood's (20-40)
@@ -258,6 +282,15 @@ static void LoadConfig() {
     s_parryAngle = (float)atof(val);
     if (s_parryAngle <= 0.0f || s_parryAngle > 180.0f) s_parryAngle = 60.0f;
     s_parryStagger = GetPrivateProfileIntA("Parry", "ParryStagger", 1, ini) != 0;
+    s_parryThrow = GetPrivateProfileIntA("Parry", "ParryThrow", 0, ini) != 0;
+    s_parryShove = GetPrivateProfileIntA("Parry", "ParryShove", 1, ini) != 0;
+    s_parryGrapple = GetPrivateProfileIntA("Parry", "ParryGrapple", 1, ini) != 0;
+    s_grappleAction = GetPrivateProfileIntA("Parry", "ParryGrappleAction", 0x79, ini);
+    GetPrivateProfileStringA("Parry", "ParryShoveAnim", s_parryShoveAnim, s_parryShoveAnim, sizeof(s_parryShoveAnim), ini);
+    GetPrivateProfileStringA("Parry", "ParryShoveTracks", s_parryShoveTrack, s_parryShoveTrack, sizeof(s_parryShoveTrack), ini);
+    for (char* c = s_parryShoveTrack; *c; c++) *c = (char)tolower((unsigned char)*c);
+    s_parryThrowType = GetPrivateProfileIntA("Parry", "ParryThrowType", 14, ini);
+    if (s_parryThrowType < 13 || s_parryThrowType > 16) s_parryThrowType = 14;
     GetPrivateProfileStringA("Parry", "ParryKickDamage", "1.0", val, sizeof(val), ini);
     s_parryKickDamage = (float)atof(val);
     if (s_parryKickDamage < 0.0f) s_parryKickDamage = 0.0f;
@@ -266,17 +299,21 @@ static void LoadConfig() {
                              sizeof(s_parryReactTrack), ini);
     for (char* c = s_parryReactTrack; *c; c++) *c = (char)tolower((unsigned char)*c);
     s_reactTrackN = 0;
-    for (const char* p = s_parryReactTrack; *p && s_reactTrackN < kReactTracksMax;) {
-        while (*p == ',' || *p == ' ' || *p == '\t') p++;
-        size_t n = 0;
-        while (p[n] && p[n] != ',' && p[n] != ' ' && p[n] != '\t') n++;
-        if (n && n < sizeof(s_reactTracks[0])) {
-            memcpy(s_reactTracks[s_reactTrackN], p, n);
-            s_reactTracks[s_reactTrackN++][n] = 0;
+    for (int list = 0; list < 2; list++) {
+        for (const char* p = list ? s_parryShoveTrack : s_parryReactTrack; *p && s_reactTrackN < kReactTracksMax;) {
+            while (*p == ',' || *p == ' ' || *p == '\t') p++;
+            size_t n = 0;
+            while (p[n] && p[n] != ',' && p[n] != ' ' && p[n] != '\t') n++;
+            if (n && n < sizeof(s_reactTracks[0])) {
+                memcpy(s_reactTracks[s_reactTrackN], p, n);
+                s_reactTracks[s_reactTrackN++][n] = 0;
+            }
+            p += n;
         }
-        p += n;
+        if (!list) s_reactKickN = s_reactTrackN;
     }
-    if (!s_reactTrackN) s_parryReaction = false;
+    if (!s_reactKickN) s_parryReaction = false;
+    if (s_reactTrackN == s_reactKickN) s_parryShove = false;
     s_parryMain = GetPrivateProfileIntA("Parry", "ParryMainTrack", 1, ini) != 0;
     s_parryCamera = GetPrivateProfileIntA("Parry", "ParryCamera", 1, ini) != 0;
     s_parryKickClean = GetPrivateProfileIntA("Parry", "ParryKickClean", 1, ini) != 0;
@@ -287,6 +324,11 @@ static void LoadConfig() {
     GetPrivateProfileStringA("Parry", "ParryPrefixes", s_parryPrefixes, s_parryPrefixes, sizeof(s_parryPrefixes), ini);
     GetPrivateProfileStringA("General", "AnimName", "Show", s_animName, sizeof(s_animName), ini);
     s_inspect = GetPrivateProfileIntA("General", "Inspect", 1, ini) != 0;
+    {
+        char k[64];
+        GetPrivateProfileStringA("General", "InspectKey", "GAME", k, sizeof(k), ini);
+        s_inspectKey = ParseKey(k);
+    }
     GetPrivateProfileStringA("General", "InstantPrefixes", s_instantPrefixes, s_instantPrefixes,
                              sizeof(s_instantPrefixes), ini);
     char tmp[32];
@@ -1256,9 +1298,24 @@ static uint64_t AnimUpdateShow(void* animCtrl) {
 }
 
 static void ParryUpdate(void* animCtrl);
+static bool GameHasFocus();
+static bool PlayerGrabActive(char* player);
+
+// InspectKey set (or the menu keys missing): the plugin reads the key itself, as the game's Inspect weapon action would
+static void InspectKeyUpdate(void* animCtrl) {
+    if (!IsFppCtrl(animCtrl)) return;
+    bool down = GameHasFocus() && (GetAsyncKeyState(s_inspectKey) & 0x8000) != 0;
+    bool pressed = down && !s_inspectKeyDown;
+    s_inspectKeyDown = down;
+    if (!pressed) return;
+    void* player = nullptr;
+    __try { player = *(void**)((char*)animCtrl + 0x50); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    if (player) TryInspect(player, "Inspect key (read by the plugin)", (uintptr_t)_ReturnAddress());
+}
 
 static uint64_t __fastcall hkAnimUpdate(void* animCtrl) {
     if (s_breathHeld && IsFppCtrl(animCtrl)) BreathUpdate();
+    if (s_inspectKey && s_enabled && s_inspect) InspectKeyUpdate(animCtrl);
     if (s_parry) ParryUpdate(animCtrl);
     uint64_t ret = AnimUpdateShow(animCtrl);
     if (s_tracePlayer) TraceJump(animCtrl);
@@ -1871,6 +1928,8 @@ static void ParryEnd(const char* why, uint64_t now, bool cooldown, bool stopAnim
     }
     s_parryPhase = PARRY_NONE;
     s_parryHitPending = false;
+    s_parryThrown = false;
+    s_parryShoved = false;
     s_parryPlayer = nullptr;
 }
 
@@ -1983,6 +2042,12 @@ static void ParryUpdate(void* animCtrl) {
     __try { player = *(char**)((char*)animCtrl + 0x50); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     if (!IsPtr(player)) return;
     uint64_t now = GetTickCount64();
+    if (s_grappleRelease) {
+        s_grappleRelease = false;
+        __try { s_origPlayerInput(player + 0x8F0, (uint32_t)s_grappleAction, 0.0f, 0); }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+        ParryLog("  grapple released, grab %d", PlayerGrabActive(player));
+    }
     bool focus = GameHasFocus();
     if (!focus) s_actParryDown = false;  // a release lost with the focus
     bool down = focus && (s_parryKey ? (GetAsyncKeyState(s_parryKey) & 0x8000) != 0 : s_actParryDown);
@@ -2001,6 +2066,24 @@ static void ParryUpdate(void* animCtrl) {
             return;
         }
         // s_showCtrl cleared with reason 0: the phase's animation just ended, handled below like its end time
+        if (s_parryHitPending && s_parryThrown) {  // the grab plays the throw on both sides
+            ParryEnd("the enemy is grabbed (the game's grapple)", now, true, true);
+            return;
+        }
+        if (s_parryHitPending && s_parryShoved) {  // bare hands: Dying Light's grab break, no clash, no camera jolt
+            s_parryHitPending = false;
+            float d = 0.0f;
+            if (PlayParryState(animCtrl, player, s_parryShoveAnim, &d)) {
+                s_parryPhase = PARRY_HIT;
+                s_parryPhaseEnd = s_showUntil;
+                ParryLog("shove: %s %.2f s (+%llu ms after the press)", s_parryShoveAnim, d,
+                         (unsigned long long)(now - s_parryPressAt));
+            } else {
+                ParryLog("shove: no track %s, Bad Blood's Hit instead", s_parryShoveAnim);
+                if (!ParryPhase(animCtrl, player, PARRY_HIT, now)) ParryPhase(animCtrl, player, PARRY_RECOVERY, now);
+            }
+            return;
+        }
         if (s_parryHitPending) {
             s_parryHitPending = false;
             if (!ParryPhase(animCtrl, player, PARRY_HIT, now)) ParryPhase(animCtrl, player, PARRY_RECOVERY, now);
@@ -2069,7 +2152,25 @@ static const char* RttiName(void* obj) {
 // The parried man takes a kick from the player (Dying Light's own reflect path, damage type KICK).
 // The copy of his hit also keeps its +0x10 (the object the hit came with; his weapon gave the kick a blade's slicing
 // sound and blood): ParryKickClean sets it to the player, as the attacker (+0x08).
-static void ParryKick(char* player, char* human, const char* dmg) {
+// The parried man is thrown: the grab start every grab goes through (the attack while falling calls it from its contact
+// FUN_180DCBC50 with types 7 / 8), the man's vtable 0x2E8 = FUN_180ECCA60(man, 1, player, type). It asks the man
+// (vtable 0x7C0) and the player (vtable 0x310) whether the grab may start and returns 1 when it started; types 7-16
+// skip its grab-break check. 13-16 are the NageWaza throws (AI anim graph grab_type nagewazaback/front/right/left).
+static bool ParryThrow(char* player, char* human) {
+    int ok = 0;
+    __try {
+        void** vt = *(void***)human;
+        ok = (int)(uint8_t)((uint64_t(__fastcall*)(void*, char, void*, int))vt[0x2E8 / 8])(human, 1, player,
+                                                                                             s_parryThrowType);
+        ParryLog("  grapple (grab type %d %s, vtable RVA 0x%llX, start RVA 0x%llX): %s", s_parryThrowType,
+                 s_parryThrowType == 15 ? "right" : s_parryThrowType == 16 ? "left" : s_parryThrowType == 13 ? "back" : "front",
+                 (unsigned long long)((uintptr_t)vt - s_base), (unsigned long long)((uintptr_t)vt[0x2E8 / 8] - s_base),
+                 ok ? "started" : "refused by the game, shove instead");
+    } __except (EXCEPTION_EXECUTE_HANDLER) { ParryLog("  ERR: the throw threw, kick instead"); ok = 0; }
+    return ok != 0;
+}
+
+static void ParryKick(char* player, char* human, const char* dmg, bool shove = false) {
     alignas(16) static char kick[0x200];
     __try {
         memset(kick, 0, sizeof(kick));
@@ -2088,12 +2189,14 @@ static void ParryKick(char* player, char* human, const char* dmg) {
             int elem = FindBone(human, kChest);
             if (elem >= 0) *(int32_t*)(kick + 0x38) = elem;
         }
-        if (s_parryReaction && s_origHitSelect) {  // before the kick: its hit reaction may start inside GiveDamage
+        if ((shove || s_parryReaction) && s_origHitSelect) {  // before the kick: its reaction may start inside GiveDamage
             s_reactPendingAt = GetTickCount64();
             s_reactPendingAi = human;
+            s_reactShove = shove;
         }
         s_giveDamage(player, human, kick, 0.0f, 0, -1);
-        ParryLog("  the man takes a kick (%.1f damage)", s_parryKickDamage);
+        ParryLog("  the %s takes a %s (%.1f damage)", shove ? "enemy" : "man", shove ? "shove (kick hit)" : "kick",
+                 s_parryKickDamage);
     } __except (EXCEPTION_EXECUTE_HANDLER) { ParryLog("  ERR: the kick threw"); }
 }
 
@@ -2132,6 +2235,50 @@ static void __fastcall hkGiveDamage(void* player, void* target, void* dmg, float
     s_origGiveDamage(player, target, dmg, delay, a5, a6);
 }
 
+static bool AiHasTrack(char* ai, const char* track);
+
+// The complete object of a polymorphic subobject (MSVC RTTI: the vtable's locator gives the subobject's offset).
+static char* CompleteObject(char* obj) {
+    __try {
+        if (!IsPtr(obj) || !IsPtr(*(void**)obj)) return nullptr;
+        char* col = ((char**)*(void**)obj)[-1];
+        if (!IsPtr(col) || *(uint32_t*)col != 1) return nullptr;
+        return obj - *(int32_t*)(col + 4);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+
+// An enemy the bare-hand parry can shove: its animation bank has one of ParryShoveTracks (ordinary zombies have the
+// grab-counter reactions, Rais's men the heavy ones; demolishers, goons... have none and are left alone)
+static bool CanShove(char* ai) {
+    for (int i = s_reactKickN; i < s_reactTrackN; i++)
+        if (AiHasTrack(ai, s_reactTracks[i])) return true;
+    return false;
+}
+
+// The player's grab (player+0xBB8, byte +0x10 = active), as the drop attack's trace reads it.
+static bool PlayerGrabActive(char* player) {
+    __try {
+        char* grab = *(char**)(player + 0xBB8);
+        return IsPtr(grab) && grab[0x10] != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// Presses the game's Grapple for the player (OnInput, this = player + 0x8F0) and says whether a grab started.
+static bool ParryGrapple(char* player) {
+    if (!s_origPlayerInput) { ParryLog("  grapple: player input not hooked, shove instead"); return false; }
+    bool before = PlayerGrabActive(player), after = false;
+    __try {
+        s_origPlayerInput(player + 0x8F0, (uint32_t)s_grappleAction, 1.0f, 0);
+        s_grappleRelease = true;
+        after = PlayerGrabActive(player);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { ParryLog("  ERR: the grapple press threw"); }
+    int type = -1;
+    __try { type = ((int(__fastcall*)(void*))(*(void***)player)[0x368 / 8])(player); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    ParryLog("  grapple (action 0x%X): %s (grab %d -> %d, type %d)", s_grappleAction,
+             !before && after ? "the game grabs the enemy" : "no grab started, shove instead", before, after, type);
+    return !before && after;
+}
+
 static void __fastcall hkTakeDamage(char* self, char* dmg) {
     char* player = self - 0x18;
     if (s_parryPhase == PARRY_NONE || player != s_parryPlayer || !IsPtr(dmg)) {
@@ -2152,9 +2299,18 @@ static void __fastcall hkTakeDamage(char* self, char* dmg) {
         int type = *(int32_t*)(dmg + 0x3C);
         char* human = IsPtr(igs) ? (char*)s_dynCast(igs, 0, s_tdIGSObject, s_tdHumanAI, 0) : nullptr;
         float damage = *(float*)(dmg + 0x18);
+        bool shove = s_parryType == 2 && (s_parryShove || s_parryGrapple);
+        bool zombie = false;
+        if (!human && shove && IsPtr(igs) && type != 0x02 && type != 0x10) {  // bare hands: zombies too (not shots)
+            char* ai = CompleteObject(igs);
+            if (ai && CanShove(ai)) { human = ai; zombie = true; }
+            else ParryLog("%s hit (%.1f) from %s during %s: not shoved (no shove track in its animations)",
+                          DamageTypeName(type), damage, ai ? RttiName(ai) : "?", kParryPhase[s_parryPhase]);
+        }
         if (!human) {
-            ParryLog("%s hit (%.1f) from a non-human (zombie, fall, ...) during %s: not parried", DamageTypeName(type),
-                     damage, kParryPhase[s_parryPhase]);
+            if (!shove || !IsPtr(igs))
+                ParryLog("%s hit (%.1f) from a non-human (zombie, fall, ...) during %s: not parried", DamageTypeName(type),
+                         damage, kParryPhase[s_parryPhase]);
         } else {
             float pp[4], hp[4], fwd[4], dir[2], face[2];
             PositionOf(player, pp);
@@ -2165,17 +2321,27 @@ static void __fastcall hkTakeDamage(char* self, char* dmg) {
             float fp[3] = { 0, 0, 0 };
             if (FlatDir(pp, hp, dir) && FlatDir(fp, fwd, face))
                 angle = acosf(fmaxf(-1.0f, fminf(1.0f, dir[0] * face[0] + dir[1] * face[1]))) * 57.29578f;
-            bool melee = type < 0x13 && ((0x4F002u >> type) & 1);
+            bool melee = zombie || (type < 0x13 && ((0x4F002u >> type) & 1));
             const char* no = s_parryPhase != PARRY_LOOP ? "not in the guard (Loop)" : s_parryHitPending ? "already parried one"
                            : !melee ? "not a melee hit" : dist > s_parryRange ? "too far"
                            : angle > s_parryAngle ? "not in front" : nullptr;
-            ParryLog("%s hit (%.1f, flags 0x%X) from HumanAI %p at %.2f m, %.0f deg, during %s: %s", DamageTypeName(type),
-                     damage, *(uint32_t*)(dmg + 0x54), human, dist, angle, kParryPhase[s_parryPhase],
-                     no ? no : "PARRIED");
+            ParryLog("%s hit (%.1f, flags 0x%X) from %s %p at %.2f m, %.0f deg, during %s: %s", DamageTypeName(type),
+                     damage, *(uint32_t*)(dmg + 0x54), zombie ? RttiName(human) : "HumanAI", human, dist, angle,
+                     kParryPhase[s_parryPhase], no ? no : "PARRIED");
             if (!no) {
                 parried = true;
                 s_parryHitPending = true;
-                if (s_parryStagger && s_copyDamage && s_giveDamage) ParryKick(player, human, dmg);
+                float side = face[0] * dir[1] - face[1] * dir[0];
+                if (shove && s_parryGrapple) s_parryThrowType = side > 0.0f ? 16 : 15;
+                if (shove && s_parryGrapple && ParryThrow(player, human)) {
+                    s_parryThrown = true;  // the game's grab plays on both sides: the guard animation stops
+                } else if (shove && s_copyDamage && s_giveDamage) {
+                    s_parryShoved = true;
+                    ParryKick(player, human, dmg, true);
+                } else {
+                    s_parryThrown = s_parryType == 2 && s_parryThrow && !zombie && ParryThrow(player, human);
+                    if (!s_parryThrown && s_parryStagger && s_copyDamage && s_giveDamage) ParryKick(player, human, dmg);
+                }
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { ParryLog("ERR: reading the hit threw"); }
@@ -2294,9 +2460,11 @@ static void* __fastcall hkHitReactionSelect(char* module, int type, int damage, 
     int has[kReactTracksMax], n = 0;
     const char* no = !BuildReactEntry(entry) ? "no vanilla entry to copy yet, the game's reaction plays" : nullptr;
     if (!no) {
-        for (int i = 0; i < s_reactTrackN; i++)
+        int lo = s_reactShove ? s_reactKickN : 0, hi = s_reactShove ? s_reactTrackN : s_reactKickN;
+        for (int i = lo; i < hi; i++)
             if (AiHasTrack(ai, s_reactTracks[i])) has[n++] = i;
-        if (!n) no = "no ParryReactionTrack is in this man's animation bank (data not installed?)";
+        if (!n) no = s_reactShove ? "no ParryShoveTracks track is in its animation bank"
+                                  : "no ParryReactionTrack is in this man's animation bank (data not installed?)";
     }
     int pick = n ? has[(now / 7) % n] : 0;
     ParryLog("  the man's hit reaction starts +%llu ms after the kick (%s, damage %d, side %d, part %d, dir %d, "
@@ -3013,12 +3181,17 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID) {
         FILE* f = fopen(s_logPath, "w");  // fresh log per session
         if (f) fclose(f);
         // before the game opens its sound banks and data packs
-        if (s_enabled && (s_installSounds || s_installBindings)) {
+        if (s_enabled) {
             char dir[MAX_PATH] = {};
             GetModuleFileNameA(hInst, dir, MAX_PATH);
             char* slash = strrchr(dir, '\\');
             if (slash) slash[1] = 0;
-            InstallModData(dir, s_installSounds, s_installBindings, Log);
+            // without the menu keys (pak not writable, InstallBindings=0 on an unpatched pak...) the game never sends
+            // the Parry / Inspect weapon actions: the plugin then reads X and Y itself
+            if (!InstallModData(dir, s_installSounds, s_installBindings, Log)) {
+                if (!s_parryKey)   { s_parryKey = 'X';   Log("  Keys            no Parry key in the menu: X is read by the plugin (ParryKey)"); }
+                if (!s_inspectKey) { s_inspectKey = 'Y'; Log("  Keys            no Inspect weapon key in the menu: Y is read by the plugin (InspectKey)"); }
+            }
         }
         CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
     } else if (reason == DLL_PROCESS_DETACH) {

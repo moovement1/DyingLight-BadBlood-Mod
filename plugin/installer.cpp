@@ -24,6 +24,27 @@ static bool FileExists(const std::string& p) {
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+// A pak or bank copied from a read-only file stays read-only (CopyFile keeps the attribute), and a read-only target
+// cannot be replaced: both end in "error 5" (access denied). Clear the attribute on whatever the installer touches.
+static void ClearReadOnly(const std::string& p) {
+    DWORD a = GetFileAttributesA(p.c_str());
+    if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY))
+        SetFileAttributesA(p.c_str(), a & ~FILE_ATTRIBUTE_READONLY);
+}
+
+// Moves tmp over dest. Retries a few times: antivirus scanners and indexers briefly hold a freshly written file.
+static bool ReplaceFileRetry(const std::string& tmp, const std::string& dest) {
+    ClearReadOnly(tmp);
+    ClearReadOnly(dest);
+    for (int i = 0; i < 10; i++) {
+        if (MoveFileExA(tmp.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+        DWORD e = GetLastError();
+        if (e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION) return false;
+        Sleep(300);
+    }
+    return false;
+}
+
 static bool ReadAll(const std::string& p, std::vector<uint8_t>& out) {
     HANDLE h = CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -123,8 +144,10 @@ static void InstallSounds(const std::string& gameDir, const std::string& asiDir)
     // backup of the unchanged bank, then the new bank written next to it and moved over it
     std::string backup = bank + kBackup;
     CloseHandle(h);
+    ClearReadOnly(backup);
     if (!CopyFileA(bank.c_str(), backup.c_str(), FALSE)) { L("  Sounds          backup of %s failed, nothing added", bank.c_str()); return; }
     std::string tmp = bank + ".equip_anim_new";
+    ClearReadOnly(tmp);
     HANDLE in = CreateFileA(bank.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     HANDLE out = CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     ok = in != INVALID_HANDLE_VALUE && out != INVALID_HANDLE_VALUE;
@@ -161,11 +184,12 @@ static void InstallSounds(const std::string& gameDir, const std::string& asiDir)
     }
     if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
     if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
-    if (ok) ok = MoveFileExA(tmp.c_str(), bank.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    DWORD err = GetLastError();
+    if (ok) { ok = ReplaceFileRetry(tmp, bank); err = GetLastError(); }
     if (!ok) {
         DeleteFileA(tmp.c_str());
         L("  Sounds          could not write %s (error %lu): the Bad Blood sounds are missing this session",
-          bank.c_str(), GetLastError());
+          bank.c_str(), (unsigned long)err);
         return;
     }
     for (const PackSound* s : missing) L("  Sounds          added '%s' to %s (backup: %s%s)", s->name.c_str(), bankName, bankName, ".csb.equip_anim_backup");
@@ -434,7 +458,8 @@ static std::vector<uint8_t> CentralEntry(const std::string& name, uint32_t crc, 
     return c;
 }
 
-static void InstallBindings(const std::string& gameDir) {
+// true when the keys are in the menu (already there, or added now); write = false only checks
+static bool InstallBindings(const std::string& gameDir, bool write) {
     std::string dw = gameDir + "DW\\";
     // the highest DataN.pak with the keyboard script is the one the game uses
     int bestN = -1;
@@ -455,7 +480,7 @@ static void InstallBindings(const std::string& gameDir) {
         } while (FindNextFileA(f, &fd));
         FindClose(f);
     }
-    if (best.empty()) { L("  Bindings        no DW\\DataN.pak has %s: no Parry / Inspect keys in the menu", kScr); return; }
+    if (best.empty()) { L("  Bindings        no DW\\DataN.pak has %s: no Parry / Inspect keys in the menu", kScr); return false; }
     const char* shortName = strrchr(best.c_str(), '\\') + 1;
 
     HANDLE h = CreateFileA(best.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -464,22 +489,30 @@ static void InstallBindings(const std::string& gameDir) {
     if (ok && FindEntry(z, kMark)) {
         CloseHandle(h);
         L("  Bindings        %s has the Parry / Inspect weapon keys", shortName);
-        return;
+        return true;
+    }
+    if (!write) {
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        L("  Bindings        off (InstallBindings=0) and %s has no Parry / Inspect keys", shortName);
+        return false;
     }
     std::vector<uint8_t> raw;
     const ZipEntry* scr = ok ? FindEntry(z, kScr) : nullptr;
     ok = scr && ReadEntry(h, *scr, raw);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     std::string text(raw.begin(), raw.end());
-    if (!ok || !PatchScript(text)) { L("  Bindings        %s: %s not understood, keys not added", shortName, kScr); return; }
+    if (!ok || !PatchScript(text)) { L("  Bindings        %s: %s not understood, keys not added", shortName, kScr); return false; }
 
     // backup of the unchanged pak, then a patched copy: the new script and the marker appended where the central
     // directory was, then the central directory again with the script's entry pointing at the new copy
     std::string backup = best + kBackup, tmp = best + ".equip_anim_new";
+    ClearReadOnly(backup);
+    ClearReadOnly(tmp);
     if (!CopyFileA(best.c_str(), backup.c_str(), FALSE) || !CopyFileA(best.c_str(), tmp.c_str(), FALSE)) {
+        DWORD e = GetLastError();
         DeleteFileA(tmp.c_str());
-        L("  Bindings        could not copy %s (error %lu), keys not added", shortName, GetLastError());
-        return;
+        L("  Bindings        could not copy %s (error %lu), keys not added", shortName, (unsigned long)e);
+        return false;
     }
     std::string mark = "equip_anim key bindings (Parry, Inspect weapon) added to inputs_keyboard.scr\n";
     uint32_t crcS = Crc32((const uint8_t*)text.data(), text.size()), crcM = Crc32((const uint8_t*)mark.data(), mark.size());
@@ -511,7 +544,10 @@ static void InstallBindings(const std::string& gameDir) {
     P16(&eocd[8], count); P16(&eocd[10], count); P32(&eocd[12], cdSize); P32(&eocd[16], cdStart);
     blob.insert(blob.end(), eocd.begin(), eocd.end());
 
+    ClearReadOnly(tmp);
     HANDLE out = CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    DWORD werr = out == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    const char* step = "open the working copy";
     LARGE_INTEGER li; li.QuadPart = z.cdOffset;
     ok = out != INVALID_HANDLE_VALUE && SetFilePointerEx(out, li, nullptr, FILE_BEGIN) &&
          WriteAll(out, blob.data(), blob.size()) && SetEndOfFile(out);
@@ -527,26 +563,28 @@ static void InstallBindings(const std::string& gameDir) {
              back.size() == text.size() && memcmp(back.data(), text.data(), text.size()) == 0;
         if (c != INVALID_HANDLE_VALUE) CloseHandle(c);
     }
-    if (ok) ok = MoveFileExA(tmp.c_str(), best.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!ok && !werr) { werr = GetLastError(); step = "write or check the working copy"; }
+    if (ok) { step = "replace the pak (is it open in another program?)"; ok = ReplaceFileRetry(tmp, best); werr = ok ? 0 : GetLastError(); }
     if (!ok) {
         DeleteFileA(tmp.c_str());
-        L("  Bindings        could not write %s (error %lu), keys not added", shortName, GetLastError());
-        return;
+        L("  Bindings        could not write %s (error %lu, at: %s), keys not added; attributes 0x%lX", shortName,
+          (unsigned long)werr, step, (unsigned long)GetFileAttributesA(best.c_str()));
+        return false;
     }
     L("  Bindings        Parry (X) and Inspect weapon (Y) added to Options > Controls in %s (backup: %s%s)", shortName,
       shortName, kBackup);
+    return true;
 }
 
-void InstallModData(const char* asiDir, bool sounds, bool bindings, InstallLog log) {
+bool InstallModData(const char* asiDir, bool sounds, bool bindings, InstallLog log) {
     L = log;
     std::string dir = asiDir;  // the game folder (the .asi sits next to DyingLightGame.exe)
     L("Data install");
     if (!FileExists(dir + "DW\\Data\\common_anims_PC.rpack")) {
         L("  %s is not the game folder (no DW\\Data\\common_anims_PC.rpack): nothing installed", asiDir);
-        return;
+        return false;
     }
     if (sounds) InstallSounds(dir, dir);
     else L("  Sounds          off (InstallSounds=0)");
-    if (bindings) InstallBindings(dir);
-    else L("  Bindings        off (InstallBindings=0)");
+    return InstallBindings(dir, bindings);
 }
